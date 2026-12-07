@@ -167,6 +167,149 @@ async def list_models(provider: str) -> str:
     return f"Default: {default}\n" + "\n".join(ids)
 
 
+# ---------------------------------------------------------------- images
+
+import base64
+import io
+import pathlib
+import uuid
+
+from mcp.server.mcpserver import Image as MCPImage
+from PIL import Image as PILImage
+
+BASE_DIR = pathlib.Path(__file__).parent
+OUT_DIR = pathlib.Path(os.environ.get("IMAGE_OUT_DIR", "/tmp/llm-bridge-out"))
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+OPENAI_IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-2.6-sunburst")
+GEMINI_IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3-pro-image")
+
+
+async def _load_input(input_file: str, input_url: str) -> tuple[bytes, str]:
+    if input_file:
+        p = (BASE_DIR / input_file).resolve()
+        if BASE_DIR.resolve() not in p.parents or not p.is_file():
+            raise ValueError(f"input_file not found in the deployed repo: {input_file}")
+        data = p.read_bytes()
+    elif input_url:
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            r = await client.get(input_url)
+            r.raise_for_status()
+            data = r.content
+    else:
+        raise ValueError("Give input_file (a path in the deployed repo) or input_url.")
+    fmt = (PILImage.open(io.BytesIO(data)).format or "JPEG").lower()
+    return data, "image/" + ("jpeg" if fmt in ("jpeg", "jpg", "mpo") else fmt)
+
+
+def _save_and_preview(img_bytes: bytes, label: str) -> list:
+    name = f"{label}-{uuid.uuid4().hex[:10]}.png"
+    im = PILImage.open(io.BytesIO(img_bytes))
+    im.save(OUT_DIR / name, format="PNG")
+    w, h = im.size
+    preview = im.convert("RGB")
+    preview.thumbnail((1024, 1024))
+    buf = io.BytesIO()
+    preview.save(buf, format="JPEG", quality=85)
+    url = f"{PUBLIC_URL}/{PATH_TOKEN}/files/{name}" if PUBLIC_URL else f"/{PATH_TOKEN}/files/{name}"
+    note = (
+        f"Saved full-size image ({w}x{h}). Open: {url}\n"
+        "Note: files live on the server's temporary disk and are lost when the free service sleeps or redeploys."
+    )
+    return [note, MCPImage(data=buf.getvalue(), format="jpeg")]
+
+
+@mcp.tool()
+async def edit_image(
+    provider: str,
+    prompt: str,
+    input_file: str = "",
+    input_url: str = "",
+    model: str = "",
+    size: str = "",
+    quality: str = "high",
+) -> list:
+    """Edit a photo with OpenAI (GPT Image) or Gemini (Nano Banana). Returns a preview and a link to the full image.
+
+    provider: 'openai' or 'gemini'.
+    prompt: what to change and what to keep (be explicit about preserving identity).
+    input_file: path of an image inside the deployed repo, e.g. 'inputs/portrait-01.jpg'.
+    input_url: alternatively, a public URL of the image.
+    model: optional; defaults to OPENAI_IMAGE_MODEL / GEMINI_IMAGE_MODEL.
+    size: OpenAI only, e.g. '1024x1536' (portrait) or 'auto'. Gemini keeps the input aspect ratio.
+    quality: OpenAI only: 'low' | 'medium' | 'high' | 'auto'.
+    """
+    p = provider.lower().strip()
+    try:
+        data, mime = await _load_input(input_file, input_url)
+    except Exception as e:  # noqa: BLE001
+        return [f"Input error: {e}"]
+
+    if p == "openai":
+        if not OPENAI_API_KEY:
+            return [_missing("OPENAI_API_KEY")]
+        use_model = model or OPENAI_IMAGE_MODEL
+        form = {"model": use_model, "prompt": prompt, "n": "1"}
+        if size:
+            form["size"] = size
+        if quality:
+            form["quality"] = quality
+        ext = mime.split("/")[-1]
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(
+                "https://api.openai.com/v1/images/edits",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                data=form,
+                files={"image[]": (f"input.{ext}", data, mime)},
+            )
+        if r.status_code != 200:
+            return [f"OpenAI error {r.status_code}: {r.text[:1500]}"]
+        items = r.json().get("data") or []
+        if not items or not items[0].get("b64_json"):
+            return [f"OpenAI returned no image: {r.text[:800]}"]
+        out = _save_and_preview(base64.b64decode(items[0]["b64_json"]), "openai")
+        out[0] = f"[{use_model}] " + out[0]
+        return out
+
+    if p == "gemini":
+        if not GEMINI_API_KEY:
+            return [_missing("GEMINI_API_KEY")]
+        use_model = model or GEMINI_IMAGE_MODEL
+        body = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}},
+                    {"text": prompt},
+                ],
+            }],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+        }
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{use_model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json=body,
+            )
+        if r.status_code != 200:
+            return [f"Gemini error {r.status_code}: {r.text[:1500]}"]
+        resp = r.json()
+        parts = ((resp.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        imgs = [
+            (pt.get("inlineData") or pt.get("inline_data"))
+            for pt in parts
+            if (pt.get("inlineData") or pt.get("inline_data")) and not pt.get("thought")
+        ]
+        texts = [pt["text"] for pt in parts if pt.get("text") and not pt.get("thought")]
+        if not imgs:
+            return [f"Gemini returned no image. Text: {' '.join(texts)[:800]} | raw: {str(resp)[:600]}"]
+        out = _save_and_preview(base64.b64decode(imgs[-1]["data"]), "gemini")
+        out[0] = f"[{resp.get('modelVersion', use_model)}] " + out[0]
+        return out
+
+    return ["provider must be 'openai' or 'gemini'"]
+
+
 app = mcp.streamable_http_app(
     streamable_http_path=f"/{PATH_TOKEN}/mcp",
     stateless_http=True,
@@ -181,6 +324,21 @@ async def health(_request):
 
 
 app.router.add_route("/", health, methods=["GET", "HEAD"])
+
+
+async def serve_file(request):
+    from starlette.responses import FileResponse
+
+    if request.path_params["token"] != PATH_TOKEN:
+        return PlainTextResponse("not found", status_code=404)
+    name = pathlib.Path(request.path_params["name"]).name
+    f = OUT_DIR / name
+    if not f.is_file():
+        return PlainTextResponse("expired or not found", status_code=404)
+    return FileResponse(f)
+
+
+app.router.add_route("/{token}/files/{name}", serve_file, methods=["GET"])
 
 
 if __name__ == "__main__":
